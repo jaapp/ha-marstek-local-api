@@ -2,7 +2,22 @@
 
 ## Overview
 
-This test suite validates the integration components in isolation without requiring a full Home Assistant installation.
+The standalone tools exercise the Marstek Local API. The OptionsFlow regression
+tests run against Home Assistant Core with device communication mocked.
+
+## OptionsFlow Regression Tests
+
+From the repository root, use a Python 3.14.2+ virtual environment:
+
+```bash
+python -m pip install 'homeassistant==2026.11.3' \
+  'aiodhcpwatcher==1.2.7' 'aiodiscover==3.3.2' 'cached-ipaddress==1.1.2'
+python -m unittest discover -s test -p test_options_flow.py -v
+```
+
+The extra dependencies are the requirements of HA's DHCP component, which the
+integration imports. These tests use a temporary configuration directory. They
+do not need a running Home Assistant instance or any Marstek devices.
 
 ## Test Scripts
 
