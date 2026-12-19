@@ -1,6 +1,5 @@
 """Home Assistant coordinator and sensor tests for aggregate energy counters."""
 
-import logging
 import unittest
 from unittest.mock import patch
 
@@ -146,8 +145,13 @@ class AggregateCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         self.assert_energy_sensor_values(entities, None)
 
         self.apis["B"].responses["es"] = self.energy_payload(0)
-        await coordinator.async_refresh()
+        with self.assertLogs(coordinator_module._LOGGER, level="INFO") as logs:
+            await coordinator.async_refresh()
         self.assert_energy_sensor_values(entities, 1)
+        self.assertEqual(
+            sum("available again" in message for message in logs.output),
+            len(COUNTERS),
+        )
 
         self.apis["A"].responses["es"] = self.energy_payload(0)
         await coordinator.async_refresh()
