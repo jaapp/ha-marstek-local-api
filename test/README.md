@@ -24,6 +24,14 @@ Standalone test tool that:
 
 ## Running Tests
 
+Run the offline aggregate counter tests with:
+
+```bash
+python3 -m unittest discover -s test -p 'test_coordinator_aggregates.py'
+```
+
+These use Home Assistant stubs, not a running Home Assistant instance or device.
+
 ### Quick Test
 
 ```bash

@@ -94,6 +94,12 @@ After setup you can return to **Settings → Devices & Services → Marstek Loca
 
 Every sensor listed above also exists in an aggregated form under the **Marstek System** device whenever you manage multiple batteries together (prefixed with `system_`).
 
+System lifetime energy totals are unknown until every configured device has a fresh,
+valid counter for that total. Zero is valid; missing or stale counters are not treated
+as zero. Totals resume when the counters return. A device that fails to connect during
+setup requires an integration reload to retry; until then it still blocks lifetime
+totals. System entity identity continues to be based on devices connected at setup.
+
 ### Mode Control Buttons
 
 Each battery exposes three button entities for quick mode switching:
