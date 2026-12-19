@@ -157,6 +157,23 @@ class AggregateCoordinatorTests(unittest.IsolatedAsyncioTestCase):
         await coordinator.async_refresh()
         self.assert_energy_sensor_values(entities, 0)
 
+    async def test_invalid_counter_does_not_affect_other_totals(self):
+        coordinator, entities = await self.create_coordinator(
+            [
+                {"ble_mac": "A", "host": "available-a", "port": 30000, "device": "VenusE 3.0"},
+                {"ble_mac": "B", "host": "available-b", "port": 30000, "device": "VenusE 3.0"},
+            ],
+            initial_responses={"A": self.energy_payload(1000), "B": self.energy_payload(0)},
+        )
+        for value in (None, float("nan"), True):
+            with self.subTest(value=value):
+                payload = self.energy_payload(0)
+                payload["total_grid_input_energy"] = value
+                self.apis["B"].responses["es"] = payload
+                await coordinator.async_refresh()
+                self.assertIsNone(entities["system_total_grid_import"].native_value)
+                self.assertEqual(entities["system_total_grid_export"].native_value, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

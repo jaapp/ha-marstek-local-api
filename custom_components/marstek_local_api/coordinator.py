@@ -513,18 +513,14 @@ class MarstekDataUpdateCoordinator(DataUpdateCoordinator):
                     es_status["bat_power"] = self.compatibility.scale_value(
                         es_status["bat_power"], "bat_power"
                     )
-                if "total_grid_input_energy" in es_status:
-                    es_status["total_grid_input_energy"] = self.compatibility.scale_value(
-                        es_status["total_grid_input_energy"], "total_grid_input_energy"
-                    )
-                if "total_grid_output_energy" in es_status:
-                    es_status["total_grid_output_energy"] = self.compatibility.scale_value(
-                        es_status["total_grid_output_energy"], "total_grid_output_energy"
-                    )
-                if "total_load_energy" in es_status:
-                    es_status["total_load_energy"] = self.compatibility.scale_value(
-                        es_status["total_load_energy"], "total_load_energy"
-                    )
+                for key in ("total_grid_input_energy", "total_grid_output_energy", "total_load_energy"):
+                    if key not in es_status:
+                        continue
+                    if isinstance(es_status[key], bool):
+                        _LOGGER.warning("Invalid boolean energy counter %s", key)
+                        es_status[key] = None
+                    else:
+                        es_status[key] = self.compatibility.scale_value(es_status[key], key)
 
                 data["es"] = es_status
                 self.category_last_updated["es"] = time.time()
