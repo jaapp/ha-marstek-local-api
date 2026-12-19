@@ -50,6 +50,7 @@ class MarstekMultiDeviceCoordinator(DataUpdateCoordinator):
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=config_entry,
             name="Marstek System",
             update_interval=timedelta(seconds=scan_interval),
         )
