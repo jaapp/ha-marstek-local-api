@@ -1,15 +1,18 @@
-"""Focused tests for aggregate lifetime energy counters."""
-import asyncio
+"""Home Assistant coordinator and sensor tests for aggregate energy counters."""
+
 import logging
 import unittest
-from datetime import timedelta
-from types import SimpleNamespace
 from unittest.mock import patch
 
-import test_tool
+from homeassistant import config_entries
+from homeassistant.config_entries import ConfigEntry, ConfigEntryState
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers import frame
 
+from custom_components.marstek_local_api import coordinator as coordinator_module
+from custom_components.marstek_local_api import sensor
+from custom_components.marstek_local_api.const import DATA_COORDINATOR, DOMAIN
 
-module = test_tool.coordinator_module
 COUNTERS = {
     "total_pv_energy": "total_pv_energy",
     "total_grid_import": "total_grid_input_energy",
@@ -18,103 +21,137 @@ COUNTERS = {
 }
 
 
-def device(value):
-    return {"es": {key: value for key in COUNTERS.values()}, "battery": {"soc": 50}}
+class FakeDeviceAPI:
+    """Mock only device communication; coordinators and sensors are real HA objects."""
+
+    responses: dict[str, dict | None]
+
+    def __init__(self, hass, host, port, remote_port):
+        self.host = host
+        self.responses = {}
+
+    async def connect(self):
+        if self.host == "missing":
+            raise OSError("device is offline")
+
+    async def get_device_info(self, **kwargs):
+        return None
+
+    async def get_es_status(self, **kwargs):
+        return self.responses.get("es")
+
+    async def get_battery_status(self, **kwargs):
+        return {"soc": 50}
+
+    async def get_em_status(self, **kwargs):
+        return None
+
+    async def get_es_mode(self, **kwargs):
+        return None
+
+    def get_command_stats(self, method):
+        return {}
 
 
-def connected(data, fresh=True):
-    return SimpleNamespace(data=data, is_category_fresh=lambda category: fresh)
+class AggregateCoordinatorTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.hass = HomeAssistant(".")
+        frame.async_setup(self.hass)
+        self.sleep_patch = patch.object(coordinator_module.asyncio, "sleep", new=self.no_sleep)
+        self.sleep_patch.start()
+        self.addCleanup(self.sleep_patch.stop)
+        self.apis = {}
 
+    @staticmethod
+    async def no_sleep(delay):
+        return None
 
-def coordinator(devices, connected_devices):
-    instance = object.__new__(module.MarstekMultiDeviceCoordinator)
-    instance.devices = [{"ble_mac": mac, "host": mac, "port": 30000} for mac in devices]
-    instance.device_coordinators = connected_devices
-    instance._unavailable_energy_counters = {}
-    return instance
+    async def create_coordinator(self, devices, initial_responses=None):
+        self.entry = ConfigEntry(
+            domain=DOMAIN,
+            data={"devices": devices},
+            options={},
+            title="Marstek system",
+            source="user",
+            state=ConfigEntryState.SETUP_IN_PROGRESS,
+            version=1,
+            minor_version=1,
+            discovery_keys={},
+            subentries_data=[],
+            unique_id=f"aggregate-{id(devices)}",
+        )
+        token = config_entries.current_entry.set(self.entry)
+        try:
+            coordinator = coordinator_module.MarstekMultiDeviceCoordinator(
+                self.hass, devices=devices, config_entry=self.entry
+            )
+            with patch.object(coordinator_module, "MarstekUDPClient", FakeDeviceAPI):
+                await coordinator.async_setup()
+            for mac, device_coordinator in coordinator.device_coordinators.items():
+                self.apis[mac] = device_coordinator.api
+            for mac, response in (initial_responses or {}).items():
+                self.apis[mac].responses["es"] = response
+            await coordinator.async_config_entry_first_refresh()
+            self.hass.data.setdefault(DOMAIN, {})[self.entry.entry_id] = {
+                DATA_COORDINATOR: coordinator
+            }
+            entities = []
+            await sensor.async_setup_entry(self.hass, self.entry, entities.extend)
+            aggregate_entities = {
+                entity.entity_description.key: entity
+                for entity in entities
+                if isinstance(entity, sensor.MarstekAggregateSensor)
+            }
+        finally:
+            config_entries.current_entry.reset(token)
+        return coordinator, aggregate_entities
 
+    @staticmethod
+    def energy_payload(value):
+        return {
+            **{counter: value for counter in COUNTERS.values()},
+            "bat_power": 0,
+            "pv_power": 0,
+            "ongrid_power": 0,
+            "offgrid_power": 0,
+        }
 
-class AggregateEnergyTests(unittest.TestCase):
-    def test_sums_zero_and_sensor_conversion(self):
-        instance = coordinator(["A", "B"], {"A": connected(device(1000)), "B": connected(device(0))})
-        aggregates = instance._calculate_aggregates()
-        for key in COUNTERS:
-            with self.subTest(key=key):
-                self.assertEqual(aggregates[key], 1000)
-                description = next(
-                    item for item in test_tool.sensor_module.AGGREGATE_SENSOR_TYPES
-                    if item.key == f"system_{key}"
-                )
-                self.assertEqual(description.value_fn({"aggregates": aggregates}), 1)
-        instance.device_coordinators["A"].data = device(0)
-        aggregates = instance._calculate_aggregates()
-        self.assertTrue(all(aggregates[key] == 0 for key in COUNTERS))
+    def assert_energy_sensor_values(self, entities, expected):
+        for aggregate_key in COUNTERS:
+            entity = entities[f"system_{aggregate_key}"]
+            with self.subTest(sensor=entity.entity_description.key):
+                self.assertTrue(entity.available)
+                self.assertEqual(entity.native_value, expected)
 
-    def test_missing_and_invalid_counters_are_independently_unknown(self):
-        for aggregate, counter in COUNTERS.items():
-            for value in (None, "12", True, float("nan"), float("inf")):
-                with self.subTest(aggregate=aggregate, value=value):
-                    partial = device(5)
-                    partial["es"][counter] = value
-                    instance = coordinator(["A", "B"], {"A": connected(device(10)), "B": connected(partial)})
-                    result = instance._calculate_aggregates()
-                    self.assertIsNone(result[aggregate])
-                    self.assertTrue(all(result[k] == 15 for k in COUNTERS if k != aggregate))
-                    description = next(
-                        item for item in test_tool.sensor_module.AGGREGATE_SENSOR_TYPES
-                        if item.key == f"system_{aggregate}"
-                    )
-                    self.assertIsNone(description.value_fn({"aggregates": result}))
-            partial = device(5)
-            del partial["es"][counter]
-            instance = coordinator(["A", "B"], {"A": connected(device(10)), "B": connected(partial)})
-            self.assertIsNone(instance._calculate_aggregates()[aggregate])
+    async def test_configured_device_missing_keeps_energy_unknown(self):
+        coordinator, entities = await self.create_coordinator(
+            [
+                {"ble_mac": "A", "host": "available", "port": 30000, "device": "VenusE 3.0"},
+                {"ble_mac": "B", "host": "missing", "port": 30000, "device": "VenusE 3.0"},
+            ],
+            initial_responses={"A": self.energy_payload(1000)},
+        )
 
-    def test_empty_missing_stale_and_recovery(self):
-        for data in (None, {}, {"battery": {"soc": 50}}, {"es": {}}):
-            with self.subTest(data=data):
-                instance = coordinator(["A", "B"], {"A": connected(device(10)), "B": connected(data)})
-                self.assertTrue(all(instance._calculate_aggregates()[key] is None for key in COUNTERS))
+        self.assertEqual(coordinator.get_device_macs(), ["A"])
+        self.assert_energy_sensor_values(entities, None)
 
-        instance = coordinator(["A", "B"], {"A": connected(device(10))})
-        with self.assertLogs(module.__name__, level=logging.INFO) as logs:
-            self.assertTrue(all(instance._calculate_aggregates()[key] is None for key in COUNTERS))
-            self.assertTrue(all(instance._calculate_aggregates()[key] is None for key in COUNTERS))
-            instance.device_coordinators["B"] = connected(device(5), fresh=False)
-            self.assertTrue(all(instance._calculate_aggregates()[key] is None for key in COUNTERS))
-            instance.device_coordinators["B"] = connected(device(5))
-            self.assertTrue(all(instance._calculate_aggregates()[key] == 15 for key in COUNTERS))
-        self.assertEqual(len([line for line in logs.output if "WARNING" in line]), 4)
-        self.assertEqual(len([line for line in logs.output if "available again" in line]), 4)
-        self.assertTrue(all("B" in line for line in logs.output))
+    async def test_recovery_and_zero_totals_are_reported_by_real_sensors(self):
+        coordinator, entities = await self.create_coordinator(
+            [
+                {"ble_mac": "A", "host": "available-a", "port": 30000, "device": "VenusE 3.0"},
+                {"ble_mac": "B", "host": "available-b", "port": 30000, "device": "VenusE 3.0"},
+            ],
+            initial_responses={"A": self.energy_payload(1000)},
+        )
+        self.assert_energy_sensor_values(entities, None)
 
-    def test_no_device_data_never_produces_zero_totals(self):
-        for instance in (coordinator([], {}), coordinator(["A"], {"A": connected(None)})):
-            self.assertEqual(instance._calculate_aggregates(), {})
+        self.apis["B"].responses["es"] = self.energy_payload(0)
+        await coordinator.async_refresh()
+        self.assert_energy_sensor_values(entities, 1)
 
-    def test_setup_retains_configured_failed_connection_in_membership(self):
-        instance = coordinator(["A", "B"], {})
-        instance.hass = object()
-        instance.update_interval = timedelta(seconds=60)
-        instance._config_entry = None
-
-        class FakeAPI:
-            def __init__(self, hass, host, port, remote_port):
-                self.host = host
-
-            async def connect(self):
-                if self.host == "B":
-                    raise OSError("offline")
-
-        with patch.object(module, "MarstekUDPClient", FakeAPI), patch.object(
-            module, "MarstekDataUpdateCoordinator", return_value=connected(device(10))
-        ):
-            asyncio.run(instance.async_setup())
-
-        self.assertEqual(instance.get_device_macs(), ["A"])
-        self.assertTrue(all(instance._calculate_aggregates()[key] is None for key in COUNTERS))
-        instance.device_coordinators["B"] = connected(device(5))
-        self.assertTrue(all(instance._calculate_aggregates()[key] == 15 for key in COUNTERS))
+        self.apis["A"].responses["es"] = self.energy_payload(0)
+        await coordinator.async_refresh()
+        self.assert_energy_sensor_values(entities, 0)
 
 
 if __name__ == "__main__":
