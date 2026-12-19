@@ -72,7 +72,7 @@ class MockHomeAssistant:  # pragma: no cover - simple mock
 class MockDataUpdateCoordinator:  # pragma: no cover - simple mock
     """Mock DataUpdateCoordinator class."""
 
-    def __init__(self, hass, logger, name, update_interval):
+    def __init__(self, hass, logger, name, update_interval, config_entry=None):
         pass
 
 
