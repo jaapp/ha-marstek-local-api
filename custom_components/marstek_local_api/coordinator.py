@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from datetime import timedelta
 import logging
+import math
 import random
 import time
 from typing import Any
@@ -44,10 +45,12 @@ class MarstekMultiDeviceCoordinator(DataUpdateCoordinator):
         self.device_coordinators: dict[str, MarstekDataUpdateCoordinator] = {}
         self.update_count = 1
         self._config_entry = config_entry
+        self._unavailable_energy_counters: dict[str, set[str]] = {}
 
         super().__init__(
             hass,
             _LOGGER,
+            config_entry=config_entry,
             name="Marstek System",
             update_interval=timedelta(seconds=scan_interval),
         )
@@ -97,6 +100,46 @@ class MarstekMultiDeviceCoordinator(DataUpdateCoordinator):
             return self.device_coordinators[mac].data or {}
         return {}
 
+    def _sum_energy_counter(self, aggregate_key: str, counter_key: str) -> int | float | None:
+        """Sum only when every configured device has a fresh, numeric counter."""
+        values = []
+        unavailable = set()
+        for device in self.devices:
+            mac = device.get("ble_mac") or device.get("wifi_mac")
+            label = mac or device.get("host") or "<unknown device>"
+            coordinator = self.device_coordinators.get(mac) if mac else None
+            data = coordinator.data if coordinator else None
+            es = data.get("es") if isinstance(data, dict) else None
+            value = es.get(counter_key) if isinstance(es, dict) else None
+            if (
+                not coordinator
+                or not coordinator.is_category_fresh("es")
+                or isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or (isinstance(value, float) and not math.isfinite(value))
+            ):
+                unavailable.add(label)
+            else:
+                values.append(value)
+
+        previous = self._unavailable_energy_counters.get(aggregate_key, set())
+        if unavailable:
+            if unavailable != previous:
+                _LOGGER.warning(
+                    "Aggregate %s unavailable: counter %s missing, invalid or stale for device(s) %s",
+                    aggregate_key, counter_key, ", ".join(sorted(unavailable)),
+                )
+            self._unavailable_energy_counters[aggregate_key] = unavailable
+            return None
+
+        if previous:
+            _LOGGER.info(
+                "Aggregate %s available again after counter %s recovered for device(s) %s",
+                aggregate_key, counter_key, ", ".join(sorted(previous)),
+            )
+            self._unavailable_energy_counters.pop(aggregate_key, None)
+        return sum(values) if self.devices else None
+
     def _calculate_aggregates(self) -> dict[str, Any]:
         """Calculate aggregate values across all devices."""
         aggregates = {}
@@ -107,8 +150,16 @@ class MarstekMultiDeviceCoordinator(DataUpdateCoordinator):
             if coordinator.data:
                 all_device_data.append(coordinator.data)
 
+        for aggregate_key, counter_key in (
+            ("total_pv_energy", "total_pv_energy"),
+            ("total_grid_import", "total_grid_input_energy"),
+            ("total_grid_export", "total_grid_output_energy"),
+            ("total_load_energy", "total_load_energy"),
+        ):
+            aggregates[aggregate_key] = self._sum_energy_counter(aggregate_key, counter_key)
+
         if not all_device_data:
-            return aggregates
+            return {}
 
         # Power aggregates
         total_power = sum(
@@ -183,22 +234,6 @@ class MarstekMultiDeviceCoordinator(DataUpdateCoordinator):
             aggregates["combined_state"] = "idle"
 
         # Energy aggregates
-        aggregates["total_pv_energy"] = sum(
-            d.get("es", {}).get("total_pv_energy", 0) or 0
-            for d in all_device_data
-        )
-        aggregates["total_grid_import"] = sum(
-            d.get("es", {}).get("total_grid_input_energy", 0) or 0
-            for d in all_device_data
-        )
-        aggregates["total_grid_export"] = sum(
-            d.get("es", {}).get("total_grid_output_energy", 0) or 0
-            for d in all_device_data
-        )
-        aggregates["total_load_energy"] = sum(
-            d.get("es", {}).get("total_load_energy", 0) or 0
-            for d in all_device_data
-        )
         aggregates["total_solar_power"] = sum(
             d.get("es", {}).get("pv_power", 0) or 0
             for d in all_device_data
@@ -478,18 +513,14 @@ class MarstekDataUpdateCoordinator(DataUpdateCoordinator):
                     es_status["bat_power"] = self.compatibility.scale_value(
                         es_status["bat_power"], "bat_power"
                     )
-                if "total_grid_input_energy" in es_status:
-                    es_status["total_grid_input_energy"] = self.compatibility.scale_value(
-                        es_status["total_grid_input_energy"], "total_grid_input_energy"
-                    )
-                if "total_grid_output_energy" in es_status:
-                    es_status["total_grid_output_energy"] = self.compatibility.scale_value(
-                        es_status["total_grid_output_energy"], "total_grid_output_energy"
-                    )
-                if "total_load_energy" in es_status:
-                    es_status["total_load_energy"] = self.compatibility.scale_value(
-                        es_status["total_load_energy"], "total_load_energy"
-                    )
+                for key in ("total_grid_input_energy", "total_grid_output_energy", "total_load_energy"):
+                    if key not in es_status:
+                        continue
+                    if isinstance(es_status[key], bool):
+                        _LOGGER.warning("Invalid boolean energy counter %s", key)
+                        es_status[key] = None
+                    else:
+                        es_status[key] = self.compatibility.scale_value(es_status[key], key)
 
                 data["es"] = es_status
                 self.category_last_updated["es"] = time.time()
